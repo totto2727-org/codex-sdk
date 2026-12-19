@@ -1,0 +1,182 @@
+// Formal specification of Codex SDK thread turn aggregation and output-schema cleanup.
+// Mirrors src/cli/thread.mbt (`Thread::run`, `Thread::run_streamed`, `run_streamed_internal`).
+// Underlying child-process lifecycle and JSONL transport are delegated to
+// `totto2727/agent-core-sdk` (`specs/cli-session-lifecycle.fsl`).
+
+@requirement("REQ-CDX-000", "Codex thread turn lifecycle, thread ID persistence, buffered failure handling, and output schema cleanup")
+spec CodexThreadTurnLifecycle {
+  enum Phase {
+    Idle, Running, Terminated
+  }
+
+  enum Mode {
+    Buffered, Streamed
+  }
+
+  enum ThreadIdState {
+    IdUnset, IdSet
+  }
+
+  enum SchemaFileState {
+    SchemaNone, SchemaActive, SchemaCleaned
+  }
+
+  enum Outcome {
+    NoOutcome, TurnSucceeded, TurnFailedError, CancelledError
+  }
+
+  state {
+    phase: Phase,
+    mode: Mode,
+    thread_id: ThreadIdState,
+    ever_had_id: Bool,
+    schema_file: SchemaFileState,
+    has_final_response: Bool,
+    has_usage: Bool,
+    turn_failure_recorded: Bool,
+    outcome: Outcome
+  }
+
+  init {
+    phase = Idle
+    mode = Buffered
+    thread_id = IdUnset
+    ever_had_id = false
+    schema_file = SchemaNone
+    has_final_response = false
+    has_usage = false
+    turn_failure_recorded = false
+    outcome = NoOutcome
+  }
+
+  @requirement("REQ-CDX-001", "Starting a turn prepares an optional temporary output schema file and runs the CLI stream")
+  action start_turn(run_mode: Mode, with_schema: Bool) {
+    requires phase == Idle
+    phase = Running
+    mode = run_mode
+    has_final_response = false
+    has_usage = false
+    turn_failure_recorded = false
+    outcome = NoOutcome
+    if with_schema {
+      schema_file = SchemaActive
+    }
+
+    else {
+      schema_file = SchemaNone
+    }
+
+    ensures phase == Running
+  }
+
+  @requirement("REQ-CDX-002", "ThreadStarted event captures and persists the thread identifier")
+  action on_thread_started() {
+    requires phase == Running
+    thread_id = IdSet
+    ever_had_id = true
+    ensures thread_id == IdSet
+  }
+
+  @requirement("REQ-CDX-003", "Completed AgentMessage item updates buffered final_response")
+  action on_agent_message_completed() {
+    requires phase == Running
+    requires not turn_failure_recorded
+    has_final_response = true
+    ensures has_final_response
+  }
+
+  @requirement("REQ-CDX-004", "TurnCompleted event records token usage")
+  action on_turn_completed() {
+    requires phase == Running
+    requires not turn_failure_recorded
+    has_usage = true
+    ensures has_usage
+  }
+
+  @requirement("REQ-CDX-005", "TurnFailed in buffered mode records the failure and stops streaming")
+  action on_turn_failed_buffered() {
+    requires phase == Running
+    requires mode == Buffered
+    requires not turn_failure_recorded
+    turn_failure_recorded = true
+    ensures turn_failure_recorded
+  }
+
+  @requirement("REQ-CDX-006", "Completing a turn cleans up any temporary output schema file and raises TurnFailed if buffered failure occurred")
+  action finish_turn() {
+    requires phase == Running
+    phase = Terminated
+    if schema_file == SchemaActive {
+      schema_file = SchemaCleaned
+    }
+
+    if mode == Buffered and turn_failure_recorded {
+      outcome = TurnFailedError
+    }
+
+    else {
+      outcome = TurnSucceeded
+    }
+
+    ensures phase == Terminated
+    ensures schema_file != SchemaActive
+  }
+
+  @requirement("REQ-CDX-007", "Cancelling a turn cleans up any temporary output schema file under protect_from_cancel")
+  action cancel_turn() {
+    requires phase == Running
+    phase = Terminated
+    if schema_file == SchemaActive {
+      schema_file = SchemaCleaned
+    }
+
+    outcome = CancelledError
+    ensures phase == Terminated
+    ensures schema_file != SchemaActive
+    ensures outcome == CancelledError
+  }
+
+  @requirement("REQ-CDX-008", "Resetting after a turn preserves the captured thread identifier for subsequent turns")
+  action reset_for_next_turn() {
+    requires phase == Terminated
+    phase = Idle
+    schema_file = SchemaNone
+    has_final_response = false
+    has_usage = false
+    turn_failure_recorded = false
+    outcome = NoOutcome
+    ensures phase == Idle
+  }
+
+  @requirement("REQ-CDX-INV-001", "Temporary output schema file is never leaked after turn termination")
+  invariant SchemaFileNeverLeaked {
+    phase == Terminated => schema_file != SchemaActive
+  }
+
+  @requirement("REQ-CDX-INV-002", "Buffered TurnFailed always terminates with TurnFailedError unless cancelled")
+  invariant BufferedTurnFailureRaises {
+    (phase == Terminated and mode == Buffered and turn_failure_recorded and outcome != CancelledError) =>(
+    outcome == TurnFailedError
+    )
+  }
+
+  @requirement("REQ-CDX-INV-003", "Once captured, thread_id persists across subsequent turns")
+  invariant ThreadIdPersists {
+    ever_had_id => thread_id == IdSet
+  }
+
+  @requirement("REQ-CDX-006", "Buffered turn with schema cleanup succeeding is reachable")
+  reachable ReachBufferedSuccessWithSchema {
+    phase == Terminated and mode == Buffered and schema_file == SchemaCleaned and outcome == TurnSucceeded and has_final_response and has_usage
+  }
+
+  @requirement("REQ-CDX-005", "Buffered TurnFailed error is reachable")
+  reachable ReachBufferedTurnFailed {
+    phase == Terminated and mode == Buffered and outcome == TurnFailedError
+  }
+
+  @requirement("REQ-CDX-007", "Cancelled turn with schema cleanup is reachable")
+  reachable ReachCancelledWithSchemaCleanup {
+    phase == Terminated and schema_file == SchemaCleaned and outcome == CancelledError
+  }
+}
